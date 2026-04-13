@@ -1,7 +1,7 @@
 // ── GitLab API helper ─────────────────────────────────────────────────────────
 
-const GITLAB_URL = process.env.GITLAB_URL ?? "https://gitlab.rahi.co";
-const GITLAB_TOKEN = process.env.GITLAB_TOKEN ?? "";
+const GITLAB_URL = process.env.GITLAB_URL;
+const GITLAB_TOKEN = process.env.GITLAB_TOKEN;
 
 function glHeaders(): HeadersInit {
   return { "PRIVATE-TOKEN": GITLAB_TOKEN };

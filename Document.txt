@@ -1,0 +1,268 @@
+================================================================================
+  DEV ASSISTANT — TEAM SETUP GUIDE
+================================================================================
+
+An AI-powered developer assistant built with Next.js + Claude Sonnet 4.6.
+It connects to our internal systems — PostgreSQL, Nomad, GitLab, web portal,
+and local FSD/LAM XML documents — and uses an agentic tool-use loop to
+autonomously diagnose bugs and suggest precise code fixes.
+
+Run it locally on your machine. Nothing leaves your machine except the question
+you type (sent to Anthropic's Claude API).
+
+--------------------------------------------------------------------------------
+  HOW IT WORKS TECHNICALLY
+--------------------------------------------------------------------------------
+
+  The assistant uses Claude's agentic tool-use loop (up to 6 turns per query).
+  On each turn, Claude decides which tool to call, executes it server-side via
+  Next.js API routes, feeds the result back to Claude, and repeats until it
+  has enough context to write a full answer.
+
+  TOOLS AVAILABLE TO CLAUDE
+  --------------------------
+
+  1. query_database
+     Runs a read-only SELECT on PostgreSQL. Blocked at app level for INSERT,
+     UPDATE, DELETE, DROP, etc. Max 50 rows returned per call.
+
+  2. list_tables / list_schemas
+     Introspects available tables and schemas before writing a query.
+
+  3. search_code
+     Full-text search across all 90+ GitLab repos via the GitLab search API.
+
+  4. read_file
+     Reads a specific source file from a GitLab repo (Java, TypeScript, XML).
+
+  5. list_directory
+     Lists files/folders inside a GitLab repo directory.
+
+  6. search_documents  ← RAG
+     BM25 full-text search over locally indexed FSD and LAM XML documents.
+     See the RAG section below for details.
+
+  7. portal_get
+     Makes authenticated GET requests to the web portal API endpoints
+     (loan details, customer info, dashboard state). Read-only.
+
+  8. portal_screenshot
+     Launches a headless Chromium browser (Puppeteer), logs into the portal,
+     navigates to a URL, and takes a full screenshot. Saved under public/screenshots/.
+
+  STREAMING
+  ---------
+  Responses stream word-by-word over SSE (Server-Sent Events). Every tool call
+  and its result is shown live in a collapsible panel in the UI.
+
+  MULTI-PROVIDER
+  --------------
+  The LLM adapter supports Anthropic, OpenAI, Gemini, and any OpenAI-compatible
+  endpoint (Ollama, vLLM, LM Studio). Switch in the UI without restarting.
+
+--------------------------------------------------------------------------------
+  RAG — DOCUMENT SEARCH
+--------------------------------------------------------------------------------
+
+  The assistant can search your FSD and LAM XML files using RAG
+  (Retrieval-Augmented Generation) with BM25 ranking — no embedding API or
+  vector database required.
+
+  HOW IT WORKS
+  ------------
+  1. You drop .xml, .pdf, .txt, or .md files into the  documents/  folder
+  2. Call POST /api/ingest-docs — the indexer:
+       a. Parses XML by walking tag paths  (e.g.  loanAccount > disbursement > rule)
+       b. Parses PDF text via pdf-parse
+       c. Splits content into 400-word chunks with 50-word overlap
+       d. Builds a BM25 index (TF-IDF with document frequency normalisation)
+       e. Persists the index to  documents/.index.json
+  3. On each query, Claude calls search_documents with keywords
+  4. Top-5 BM25-scored chunks are returned with their source file and tag path
+
+  WHY BM25 INSTEAD OF VECTOR EMBEDDINGS
+  --------------------------------------
+  - No external embedding API needed (no cost, no latency)
+  - Works well for domain-specific technical terms (field names, rule codes)
+  - Deterministic — same query always returns the same result
+  - Index is human-readable JSON you can inspect
+
+  SUPPORTED FILE TYPES
+  --------------------
+  .xml   →  tag-aware extraction (section = tag path)
+  .pdf   →  full text via pdf-parse, split by paragraph
+  .txt   →  split by double newline
+  .md    →  split by headings and blank lines
+
+--------------------------------------------------------------------------------
+  PORTAL ACCESS
+--------------------------------------------------------------------------------
+
+  Both portal tools use Puppeteer (headless Chromium) for authentication.
+
+  LOGIN FLOW
+  ----------
+  1. First call launches headless Chrome, navigates to the portal login page
+  2. Fills in username + password from .env.local
+  3. Submits the form and waits for navigation
+  4. Extracts all session cookies from the browser
+  5. Caches them in server memory for 30 minutes
+  6. Subsequent calls reuse the cached cookies — no re-login needed
+
+  portal_get     →  uses cached cookies in a plain fetch() call (fast)
+  portal_screenshot  →  injects cached cookies into a new Puppeteer page,
+                         navigates, screenshots, saves PNG to public/screenshots/
+
+  All portal access is GET-only. POST/PUT/PATCH/DELETE are never called.
+
+--------------------------------------------------------------------------------
+  PREREQUISITES
+--------------------------------------------------------------------------------
+
+  - Node.js 18+          →  https://nodejs.org
+  - Internal network access (VPN if remote)
+  - An API key for your preferred AI provider (see below)
+
+  API KEY — YOU CHOOSE YOUR PROVIDER
+  -----------------------------------
+  The assistant supports multiple AI providers. Use whichever you have access to:
+
+  Provider          Get a key from
+  ----------------  -------------------------------------------------------
+  Anthropic Claude  https://console.anthropic.com       (recommended)
+  OpenAI            https://platform.openai.com
+  Google Gemini     https://aistudio.google.com
+  Ollama            No key needed — runs fully local (free)
+  Any OpenAI-       Use your own base URL + key
+  compatible server
+
+  You enter the provider, model name, and API key directly in the UI —
+  no restart needed. Each team member can use their own key and provider.
+  You can switch providers mid-session from the sidebar.
+
+--------------------------------------------------------------------------------
+  STEP 1 — GET THE CODE
+--------------------------------------------------------------------------------
+
+    download Dev-assistant
+    cd dev-assistant
+
+--------------------------------------------------------------------------------
+  STEP 2 — INSTALL DEPENDENCIES
+--------------------------------------------------------------------------------
+
+    npm install
+
+  This downloads ~170 MB of Chromium for Puppeteer on first run.
+
+--------------------------------------------------------------------------------
+  STEP 3 — CREATE .env.local
+--------------------------------------------------------------------------------
+
+  Create  .env.local  in the project root:
+
+  -----------------------------------------------------------------------
+  ANTHROPIC_API_KEY=sk-ant-...
+
+  DB_HOST=10.2.0.189
+  DB_PORT=5432
+  DB_USER=dev
+  DB_PASSWORD=read@dev123
+
+  NOMAD_URL=http://nomad.dev.rahi.co
+  NOMAD_TOKEN=
+
+  GITLAB_URL=https://gitlab.rahi.co
+  GITLAB_TOKEN=glpat-...              ← read_api token from your GitLab profile
+
+  PORTAL_URL=https://portal.dev.rahi.cloud
+  PORTAL_USERNAME=...
+  PORTAL_PASSWORD=...
+  -----------------------------------------------------------------------
+
+  Never commit .env.local — it is already in .gitignore.
+
+--------------------------------------------------------------------------------
+  STEP 4 — INDEX YOUR DOCUMENTS (OPTIONAL BUT RECOMMENDED)
+--------------------------------------------------------------------------------
+
+  Drop FSD and LAM XML files into the  documents/  folder, then:
+
+    curl -X POST http://localhost:4000/api/ingest-docs
+
+  Output:  { "ok": true, "files": 3, "chunks": 142 }
+
+  Re-run whenever you add or update files. The index persists at
+  documents/.index.json and is loaded automatically on startup.
+
+--------------------------------------------------------------------------------
+  STEP 5 — RUN
+--------------------------------------------------------------------------------
+
+    npm run dev
+    # open http://localhost:4000
+
+--------------------------------------------------------------------------------
+  EXAMPLE PROMPTS
+--------------------------------------------------------------------------------
+
+  BUG DIAGNOSIS
+    "NullPointerException in LoanAccountProcessorImpl — TID001-L123 not found"
+    "Why is the data-transformer failing? Check the logs and DB."
+    "Batch job failed overnight — check batch_repo and show the fix."
+    "Business date change stuck IN_PROGRESS for TID001 — why?"
+
+  SPEC / DESIGN (uses RAG document search)
+    "What is the expected approval flow for loan disbursement per the FSD?"
+    "What rounding rule applies to EMI calculation in the LAM config?"
+
+  PORTAL
+    "Fetch current loan details for account LA-001 from the portal."
+    "Take a screenshot of the disbursement dashboard."
+
+--------------------------------------------------------------------------------
+  DATA SOURCES  (all read-only)
+--------------------------------------------------------------------------------
+
+  Source        Access method                    Scope
+  ------------- -------------------------------- --------------------------------
+  PostgreSQL    pg pool + SQL safety guard       All microservice schemas,
+                                                 batch_repo, config-engine
+  GitLab        REST API (read_api token)        Search + read, 90+ repos
+  Nomad         HTTP API                         stderr log streaming
+  Portal        Puppeteer session + fetch GET    Loan, customer, dashboard APIs
+  Documents     BM25 index (local files)         FSD + LAM XML + PDF + Markdown
+
+--------------------------------------------------------------------------------
+  PROJECT STRUCTURE
+--------------------------------------------------------------------------------
+
+  src/
+  ├── app/api/
+  │   ├── claude-chat/route.ts      SSE stream + agentic tool-use loop
+  │   ├── nomad-logs/route.ts       Nomad log proxy
+  │   └── ingest-docs/route.ts      POST → rebuild RAG index
+  ├── components/Chat/Chat.tsx       Chat UI with live tool call panels
+  └── lib/
+      ├── db.ts                      PostgreSQL pool + read-only guard
+      ├── gitlab.ts                  GitLab API helper
+      ├── portal-auth.ts             Puppeteer login + cookie cache
+      ├── portal.ts                  Portal GET helper
+      ├── portal-screenshot.ts       Puppeteer screenshot helper
+      ├── rag.ts                     XML/PDF parser + BM25 indexer + search
+      └── llm-adapter.ts             Multi-provider adapter
+
+  documents/                         Drop FSD / LAM XML files here
+  └── .index.json                    Auto-generated BM25 index (git-ignored)
+
+--------------------------------------------------------------------------------
+  COST
+--------------------------------------------------------------------------------
+
+  Light use (few queries/day)   →  ~$2–5 / month
+  Active daily use              →  ~$10–20 / month
+
+  Each team member uses their own API key. To cut cost, switch the model
+  in the UI to claude-haiku-4-5-20251001.
+
+================================================================================

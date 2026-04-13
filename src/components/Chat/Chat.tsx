@@ -9,6 +9,7 @@ import {
   ChangeEvent,
 } from "react";
 import styles from "./Chat.module.css";
+import type { ProviderConfig, ProviderType } from "@/lib/llm-adapter";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -31,6 +32,167 @@ interface NomadJob {
   id: string;
   name: string;
   status: string;
+}
+
+// ── Provider settings ─────────────────────────────────────────────────────────
+
+interface ProviderSettings {
+  provider: ProviderType;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
+const DEFAULT_SETTINGS: ProviderSettings = {
+  provider: "anthropic",
+  apiKey: "",
+  baseUrl: "",
+  model: "claude-sonnet-4-6",
+};
+
+const STORAGE_KEY = "dev-assistant-provider";
+
+const PROVIDER_LABELS: Record<ProviderType, string> = {
+  anthropic: "Anthropic (Claude)",
+  openai: "OpenAI",
+  gemini: "Google Gemini",
+  "openai-compatible": "OpenAI-compatible",
+  ollama: "Ollama (local)",
+};
+
+const QUICK_MODELS: Record<ProviderType, string[]> = {
+  anthropic: ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5-20251001"],
+  openai: ["gpt-4o", "gpt-4o-mini", "o1", "gpt-4-turbo"],
+  gemini: ["gemini-2.0-flash", "gemini-2.5-pro", "gemini-1.5-pro", "gemini-1.5-flash"],
+  ollama: ["llama3.2", "mistral", "qwen2.5-coder", "codellama", "phi4", "gemma3"],
+  "openai-compatible": [],
+};
+
+const DEFAULT_MODELS: Record<ProviderType, string> = {
+  anthropic: "claude-sonnet-4-6",
+  openai: "gpt-4o",
+  gemini: "gemini-2.0-flash",
+  ollama: "llama3.2",
+  "openai-compatible": "",
+};
+
+function loadSettings(): ProviderSettings {
+  if (typeof window === "undefined") return DEFAULT_SETTINGS;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } as ProviderSettings;
+  } catch { /* ignore */ }
+  return DEFAULT_SETTINGS;
+}
+
+function saveSettings(s: ProviderSettings) {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(s)); } catch { /* ignore */ }
+}
+
+function toProviderConfig(s: ProviderSettings): ProviderConfig {
+  return {
+    provider: s.provider,
+    ...(s.apiKey.trim() ? { apiKey: s.apiKey.trim() } : {}),
+    ...(s.baseUrl.trim() ? { baseUrl: s.baseUrl.trim() } : {}),
+    model: s.model.trim() || DEFAULT_MODELS[s.provider],
+  };
+}
+
+// ── Provider settings panel ───────────────────────────────────────────────────
+
+function ProviderPanel({
+  settings,
+  onChange,
+}: {
+  settings: ProviderSettings;
+  onChange: (s: ProviderSettings) => void;
+}) {
+  const set = (patch: Partial<ProviderSettings>) => onChange({ ...settings, ...patch });
+
+  const needsKey = settings.provider !== "ollama";
+  const needsUrl = settings.provider === "openai-compatible" || settings.provider === "ollama";
+  const quickModels = QUICK_MODELS[settings.provider];
+
+  return (
+    <div className={styles.providerPanel}>
+      {/* Provider select */}
+      <div className={styles.providerField}>
+        <label className={styles.providerLabel}>Provider</label>
+        <select
+          className={styles.providerSelect}
+          value={settings.provider}
+          onChange={(e) => {
+            const p = e.target.value as ProviderType;
+            set({ provider: p, model: DEFAULT_MODELS[p], baseUrl: "" });
+          }}
+        >
+          {(Object.keys(PROVIDER_LABELS) as ProviderType[]).map((p) => (
+            <option key={p} value={p}>{PROVIDER_LABELS[p]}</option>
+          ))}
+        </select>
+      </div>
+
+      {/* Model */}
+      <div className={styles.providerField}>
+        <label className={styles.providerLabel}>Model</label>
+        <input
+          className={styles.providerInput}
+          placeholder={DEFAULT_MODELS[settings.provider] || "model name"}
+          value={settings.model}
+          onChange={(e) => set({ model: e.target.value })}
+        />
+        {quickModels.length > 0 && (
+          <div className={styles.quickModels}>
+            {quickModels.map((m) => (
+              <button
+                key={m}
+                className={`${styles.quickModelBtn} ${settings.model === m ? styles.quickModelActive : ""}`}
+                onClick={() => set({ model: m })}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* API Key */}
+      {needsKey && (
+        <div className={styles.providerField}>
+          <label className={styles.providerLabel}>
+            API Key
+            {settings.provider === "anthropic" && (
+              <span className={styles.providerHint}> (blank = server env)</span>
+            )}
+          </label>
+          <input
+            className={styles.providerInput}
+            type="password"
+            placeholder={settings.provider === "anthropic" ? "sk-ant-... (optional)" : "sk-..."}
+            value={settings.apiKey}
+            onChange={(e) => set({ apiKey: e.target.value })}
+          />
+        </div>
+      )}
+
+      {/* Base URL */}
+      {needsUrl && (
+        <div className={styles.providerField}>
+          <label className={styles.providerLabel}>Base URL</label>
+          <input
+            className={styles.providerInput}
+            placeholder={
+              settings.provider === "ollama"
+                ? "http://localhost:11434/v1"
+                : "http://localhost:1234/v1"
+            }
+            value={settings.baseUrl}
+            onChange={(e) => set({ baseUrl: e.target.value })}
+          />
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ── Markdown-lite renderer ────────────────────────────────────────────────────
@@ -110,13 +272,10 @@ function ToolBlock({ block }: { block: ToolCallBlock }) {
 
       {open && (
         <div className={styles.toolBody}>
-          {/* Input */}
           <div className={styles.toolSection}>
             <div className={styles.toolSectionLabel}>Input</div>
             <pre className={styles.toolPre}>{JSON.stringify(block.input, null, 2)}</pre>
           </div>
-
-          {/* Result */}
           {block.result !== undefined && (
             <div className={styles.toolSection}>
               <div className={styles.toolSectionLabel}>
@@ -131,7 +290,6 @@ function ToolBlock({ block }: { block: ToolCallBlock }) {
               </pre>
             </div>
           )}
-
           {block.error && (
             <div className={styles.toolSection}>
               <div className={styles.toolSectionLabel}>Error</div>
@@ -163,7 +321,7 @@ function MessageBubble({ msg }: { msg: Message }) {
 
   return (
     <div className={`${styles.msgRow} ${styles.assistant}`}>
-      <div className={styles.avatar}>C</div>
+      <div className={styles.avatar}>A</div>
       <div className={styles.assistantContent}>
         {msg.blocks.map((block, i) => {
           if (block.kind === "text") {
@@ -187,6 +345,20 @@ export default function Chat() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
+
+  // Provider settings
+  const [providerSettings, setProviderSettings] = useState<ProviderSettings>(DEFAULT_SETTINGS);
+  const [showProviderPanel, setShowProviderPanel] = useState(false);
+
+  // Load settings from localStorage once on mount
+  useEffect(() => {
+    setProviderSettings(loadSettings());
+  }, []);
+
+  const handleProviderChange = (s: ProviderSettings) => {
+    setProviderSettings(s);
+    saveSettings(s);
+  };
 
   // Nomad
   const [jobs, setJobs] = useState<NomadJob[]>([]);
@@ -262,13 +434,9 @@ export default function Chat() {
     const text = input.trim();
     if (!text || streaming) return;
 
-    // Build the message history as plain strings for the API
     const apiHistory = messages.map((m) => ({
       role: m.role,
-      content: m.blocks
-        .filter((b) => b.kind === "text")
-        .map((b) => (b as TextBlock).content)
-        .join(""),
+      content: m.blocks.filter((b) => b.kind === "text").map((b) => (b as TextBlock).content).join(""),
     }));
     apiHistory.push({ role: "user", content: text });
 
@@ -277,7 +445,6 @@ export default function Chat() {
     setInput("");
     setStreaming(true);
 
-    // Start assistant message with one empty text block
     const assistantMsg: Message = { role: "assistant", blocks: [{ kind: "text", content: "" }] };
     setMessages((prev) => [...prev, assistantMsg]);
 
@@ -285,7 +452,11 @@ export default function Chat() {
       const res = await fetch("/api/claude-chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: apiHistory, nomadLogs: nomadLogs ?? undefined }),
+        body: JSON.stringify({
+          messages: apiHistory,
+          nomadLogs: nomadLogs ?? undefined,
+          provider: toProviderConfig(providerSettings),
+        }),
       });
 
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
@@ -293,9 +464,6 @@ export default function Chat() {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
-
-      // Track the index of the current "pending" tool block so we can update it
-      const toolBlockIndices: Record<string, number> = {};
 
       while (true) {
         const { done, value } = await reader.read();
@@ -317,41 +485,24 @@ export default function Chat() {
             const last = copy[copy.length - 1];
 
             if (event.type === "text" && event.text) {
-              // Append to the last text block
               const lastBlock = last.blocks[last.blocks.length - 1];
               if (lastBlock?.kind === "text") {
-                last.blocks[last.blocks.length - 1] = {
-                  kind: "text",
-                  content: lastBlock.content + event.text,
-                };
+                last.blocks[last.blocks.length - 1] = { kind: "text", content: lastBlock.content + event.text };
               } else {
                 last.blocks.push({ kind: "text", content: event.text });
               }
             }
 
             if (event.type === "tool_call" && event.name && event.input) {
-              // Insert a new tool block
-              const idx = last.blocks.length;
-              toolBlockIndices[event.name + idx] = idx;
-              last.blocks.push({
-                kind: "tool_call",
-                name: event.name,
-                input: event.input,
-              });
-              // Push an empty text block for subsequent text
+              last.blocks.push({ kind: "tool_call", name: event.name, input: event.input });
               last.blocks.push({ kind: "text", content: "" });
             }
 
             if (event.type === "tool_result" && event.name) {
-              // Find the most recent tool block with this name that has no result yet
               for (let i = last.blocks.length - 1; i >= 0; i--) {
                 const b = last.blocks[i];
                 if (b.kind === "tool_call" && b.name === event.name && b.result === undefined) {
-                  last.blocks[i] = {
-                    ...b,
-                    result: event.output,
-                    error: event.error,
-                  };
+                  last.blocks[i] = { ...b, result: event.output, error: event.error };
                   break;
                 }
               }
@@ -364,17 +515,14 @@ export default function Chat() {
     } catch (e) {
       setMessages((prev) => {
         const copy = [...prev];
-        copy[copy.length - 1] = {
-          role: "assistant",
-          blocks: [{ kind: "text", content: `⚠ Error: ${String(e)}` }],
-        };
+        copy[copy.length - 1] = { role: "assistant", blocks: [{ kind: "text", content: `⚠ Error: ${String(e)}` }] };
         return copy;
       });
     } finally {
       setStreaming(false);
       setTimeout(() => inputRef.current?.focus(), 50);
     }
-  }, [input, messages, nomadLogs, streaming]);
+  }, [input, messages, nomadLogs, providerSettings, streaming]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
@@ -386,6 +534,9 @@ export default function Chat() {
     e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
   };
 
+  const activeModel = providerSettings.model || DEFAULT_MODELS[providerSettings.provider];
+  const activeProviderLabel = PROVIDER_LABELS[providerSettings.provider];
+
   // ── Render ──────────────────────────────────────────────────────────────────
 
   return (
@@ -396,10 +547,32 @@ export default function Chat() {
           <div className={styles.logoIcon}>R</div>
           <div>
             <div className={styles.logoTitle}>Dev Assistant</div>
-            <div className={styles.logoSub}>Rahi Platform · Claude</div>
+            <div className={styles.logoSub}>Platform</div>
           </div>
         </div>
 
+        {/* AI Model section */}
+        <div className={styles.sideSection}>
+          <button
+            className={styles.providerToggle}
+            onClick={() => setShowProviderPanel((v) => !v)}
+          >
+            <span className={styles.sideLabel} style={{ margin: 0 }}>AI Model</span>
+            <span className={styles.providerSummary}>{activeProviderLabel}</span>
+            <span className={styles.providerChevron}>{showProviderPanel ? "▲" : "▼"}</span>
+          </button>
+          {!showProviderPanel && (
+            <div className={styles.providerActiveLine}>
+              <span className={styles.providerDot} />
+              <span>{activeModel}</span>
+            </div>
+          )}
+          {showProviderPanel && (
+            <ProviderPanel settings={providerSettings} onChange={handleProviderChange} />
+          )}
+        </div>
+
+        {/* Nomad Logs section */}
         <div className={styles.sideSection}>
           <div className={styles.sideLabel}>Nomad Service Logs</div>
           <div className={styles.jobPickerWrap} ref={dropdownRef}>
@@ -435,6 +608,7 @@ export default function Chat() {
           {logsError && <div className={styles.logsError}>{logsError}</div>}
         </div>
 
+        {/* Database section */}
         <div className={styles.sideSection}>
           <div className={styles.sideLabel}>Database</div>
           <div className={styles.dbBadge}>
@@ -442,7 +616,7 @@ export default function Chat() {
             <span>postgres · config-engine</span>
           </div>
           <div className={styles.dbNote}>
-            Claude queries the DB automatically when needed to diagnose issues.
+            Queried automatically when needed to diagnose issues.
           </div>
         </div>
 
@@ -452,7 +626,9 @@ export default function Chat() {
           </button>
         </div>
 
-        <div className={styles.sideFooter}>Powered by Claude Sonnet 4.6</div>
+        <div className={styles.sideFooter}>
+          {activeProviderLabel} · {activeModel}
+        </div>
       </aside>
 
       {/* Main */}
@@ -463,7 +639,7 @@ export default function Chat() {
               <div className={styles.emptyIcon}>⚡</div>
               <div className={styles.emptyTitle}>Ask about any bug or error</div>
               <div className={styles.emptyHint}>
-                Claude can read your actual DB data, Nomad logs, and platform code context<br />
+                The assistant can read your actual DB data, Nomad logs, and platform code context<br />
                 to give you precise root causes and fixes.
               </div>
               <div className={styles.examples}>
@@ -485,7 +661,7 @@ export default function Chat() {
 
           {streaming && (
             <div className={`${styles.msgRow} ${styles.assistant}`} style={{ opacity: 0.5 }}>
-              <div className={styles.avatar}>C</div>
+              <div className={styles.avatar}>A</div>
               <div className={styles.bubble}>
                 <span className={styles.typingDots}><span /><span /><span /></span>
               </div>
@@ -507,7 +683,7 @@ export default function Chat() {
             <textarea
               ref={inputRef}
               className={styles.input}
-              placeholder="Describe the bug, paste a stack trace, or ask Claude to look something up… (Enter to send)"
+              placeholder="Describe the bug, paste a stack trace, or ask the assistant to look something up… (Enter to send)"
               value={input}
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}

@@ -17,3 +17,12 @@ Thumbs.db
 # IDE
 .idea/
 .vscode/
+
+# TypeScript build cache
+tsconfig.tsbuildinfo
+
+# RAG index — contains extracted document text, not source
+documents/.index.json
+
+# Portal screenshots — generated at runtime
+public/screenshots/

@@ -3,10 +3,10 @@ import { Pool, QueryResult } from "pg";
 // ── Connection pools (one per database) ──────────────────────────────────────
 
 const BASE_CONFIG = {
-  host: process.env.DB_HOST ?? "10.2.0.189",
-  port: parseInt(process.env.DB_PORT ?? "5432"),
-  user: process.env.DB_USER ?? "dev",
-  password: process.env.DB_PASSWORD ?? "read@dev123",
+  host: process.env.DB_HOST,
+  port: parseInt(process.env.DB_PORT!),
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
   max: 5,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,

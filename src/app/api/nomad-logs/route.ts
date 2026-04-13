@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
-const NOMAD_URL = process.env.NOMAD_URL ?? "http://nomad.dev.rahi.co";
-const NOMAD_TOKEN = process.env.NOMAD_TOKEN ?? "";
+const NOMAD_URL = process.env.NOMAD_URL;
+const NOMAD_TOKEN = process.env.NOMAD_TOKEN;
 
 function nomadHeaders(): HeadersInit {
   return NOMAD_TOKEN ? { "X-Nomad-Token": NOMAD_TOKEN } : {};

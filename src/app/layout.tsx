@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Rahi Dev Assistant",
-  description: "Claude-powered developer assistant for the Rahi Platform",
+  title: "Dev Assistant",
+  description: "Claude-powered developer assistant",
 };
 
 export default function RootLayout({

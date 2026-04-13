@@ -1,4 +1,3 @@
-import Anthropic from "@anthropic-ai/sdk";
 import { NextRequest } from "next/server";
 import {
   runQuery,
@@ -8,14 +7,14 @@ import {
   type AllowedDatabase,
 } from "@/lib/db";
 import { readFile, listDirectory, searchCode } from "@/lib/gitlab";
-
-// ── Client ────────────────────────────────────────────────────────────────────
-
-const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+import { portalGet } from "@/lib/portal";
+import { takePortalScreenshot } from "@/lib/portal-screenshot";
+import { searchDocuments } from "@/lib/rag";
+import { createAdapter, type ProviderConfig, type ToolDef } from "@/lib/llm-adapter";
 
 // ── System prompt ─────────────────────────────────────────────────────────────
 
-const SYSTEM_PROMPT = `You are a senior developer assistant for Rahi Platform Technologies — a fintech/lending platform.
+const SYSTEM_PROMPT = `You are a senior developer assistant for a fintech/lending platform.
 
 ## Platform stack
 - Java Spring Boot microservices: loanaccount-management, loanaccount-setup, loan-origination, loan-execution, collect, communication, data-transformer, data-loader, batch, configuration, customer-management, user-management, schedule-management, transaction-management, disbursement, fee-lib, amortization-engine, master-management, organization, accounting, payments, product-management
@@ -74,6 +73,13 @@ Never call the same tool twice for the same purpose.
 ## Why it happened
 [one sentence]
 
+## Document search
+- search_documents: search FSD and LAM XML files for specs, business rules, field mappings. Use this first when the question is about intended behaviour, not a runtime bug.
+
+## Portal tools
+- portal_get: fetch live data from the web portal UI layer (GET only — never mutates data)
+- portal_screenshot: take a screenshot of any portal page; embed the returned screenshotUrl as ![screenshot](url) in your answer
+
 ## Rules
 - Maximum 4 tool calls total, then write the answer
 - Be terse and technical — no padding
@@ -83,13 +89,13 @@ Never call the same tool twice for the same purpose.
 
 // ── Tool definitions ──────────────────────────────────────────────────────────
 
-const TOOLS: Anthropic.Tool[] = [
+const TOOLS: ToolDef[] = [
   {
     name: "query_database",
     description:
-      "Run a read-only SELECT query on the Rahi PostgreSQL databases to look up actual data when debugging. Use schema-qualified table names (e.g. tid001_customer.customers). Max 50 rows returned.",
-    input_schema: {
-      type: "object" as const,
+      "Run a read-only SELECT query on the PostgreSQL databases to look up actual data when debugging. Use schema-qualified table names (e.g. tid001_customer.customers). Max 50 rows returned.",
+    parameters: {
+      type: "object",
       properties: {
         database: {
           type: "string",
@@ -108,17 +114,13 @@ const TOOLS: Anthropic.Tool[] = [
     name: "list_tables",
     description:
       "List all tables in a schema to understand the data model before writing a query.",
-    input_schema: {
-      type: "object" as const,
+    parameters: {
+      type: "object",
       properties: {
-        database: {
-          type: "string",
-          enum: [...ALLOWED_DATABASES],
-        },
+        database: { type: "string", enum: [...ALLOWED_DATABASES] },
         schema: {
           type: "string",
-          description:
-            'Schema name, e.g. "tid001_customer", "tid001_loanaccount_management", "batch_repo", "product_configurator"',
+          description: 'Schema name, e.g. "tid001_customer", "tid001_loanaccount_management", "batch_repo", "product_configurator"',
         },
       },
       required: ["database", "schema"],
@@ -128,13 +130,10 @@ const TOOLS: Anthropic.Tool[] = [
     name: "list_schemas",
     description:
       "List all available schemas in a database. Use this first if you are unsure which schema to look in.",
-    input_schema: {
-      type: "object" as const,
+    parameters: {
+      type: "object",
       properties: {
-        database: {
-          type: "string",
-          enum: [...ALLOWED_DATABASES],
-        },
+        database: { type: "string", enum: [...ALLOWED_DATABASES] },
       },
       required: ["database"],
     },
@@ -142,17 +141,17 @@ const TOOLS: Anthropic.Tool[] = [
   {
     name: "search_code",
     description:
-      "Search for a class name, method, annotation, or any string across the GitLab codebase. Returns matching file paths and snippets. Use this to find the source of an exception class or a specific implementation.",
-    input_schema: {
-      type: "object" as const,
+      "Search for a class name, method, annotation, or any string across the GitLab codebase. Returns matching file paths and snippets.",
+    parameters: {
+      type: "object",
       properties: {
         query: {
           type: "string",
-          description: "Search term — class name, method name, exception type, annotation, etc. e.g. 'LoanAccountNotFoundException' or 'processDataTransformation'",
+          description: "Search term — class name, method name, exception type, annotation, etc.",
         },
         project: {
           type: "string",
-          description: "Optional: restrict search to a specific service repo e.g. 'loanaccount-management-module'. Omit to search across all repos.",
+          description: "Optional: restrict search to a specific service repo e.g. 'loanaccount-management-module'.",
         },
       },
       required: ["query"],
@@ -161,17 +160,17 @@ const TOOLS: Anthropic.Tool[] = [
   {
     name: "read_file",
     description:
-      "Read the full content of a source file from GitLab. Use after search_code to read the exact implementation. Returns up to 12,000 characters.",
-    input_schema: {
-      type: "object" as const,
+      "Read the full content of a source file from GitLab. Use after search_code to read the exact implementation.",
+    parameters: {
+      type: "object",
       properties: {
         project: {
           type: "string",
-          description: "Service/repo name e.g. 'loanaccount-management-module' or 'unified-web-portal'",
+          description: "Service/repo name e.g. 'loanaccount-management-module'",
         },
         path: {
           type: "string",
-          description: "Full file path within the repo e.g. 'src/main/java/co/rahi/lms/service/LoanAccountService.java'",
+          description: "Full file path within the repo",
         },
       },
       required: ["project", "path"],
@@ -180,65 +179,108 @@ const TOOLS: Anthropic.Tool[] = [
   {
     name: "list_directory",
     description:
-      "List files and folders in a directory of a GitLab repo. Use to navigate the project structure when you know the repo but not the exact file path.",
-    input_schema: {
-      type: "object" as const,
+      "List files and folders in a directory of a GitLab repo.",
+    parameters: {
+      type: "object",
       properties: {
-        project: {
-          type: "string",
-          description: "Service/repo name e.g. 'data-transformer-module'",
-        },
-        path: {
-          type: "string",
-          description: "Directory path within the repo e.g. 'src/main/java/co/rahi'. Leave empty for root.",
-        },
+        project: { type: "string", description: "Service/repo name" },
+        path: { type: "string", description: "Directory path within the repo. Leave empty for root." },
       },
       required: ["project"],
+    },
+  },
+  {
+    name: "search_documents",
+    description:
+      "Search FSD (Functional Specification Documents) and LAM XML files for business rules, field mappings, expected behaviour, and configuration specs. Use this before diving into code when you need to understand the intended design.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Keywords or question to search for, e.g. 'loan disbursement approval flow' or 'EMI calculation rounding'.",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "portal_get",
+    description:
+      "Call a GET endpoint on the web portal to retrieve live data (loan details, customer info, dashboard state, etc.). Returns JSON. Read-only — no mutations.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "API or page path relative to the portal base URL, e.g. '/api/loans', '/api/customers/CID-001'.",
+        },
+        params: {
+          type: "string",
+          description: "Optional JSON string of query parameters, e.g. '{\"page\":\"1\",\"size\":\"20\"}'.",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "portal_screenshot",
+    description:
+      "Take a screenshot of a page in the web portal. Useful for visually debugging UI issues. Returns a URL to the screenshot image that can be embedded in the response.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "URL path to navigate to, e.g. '/loans/LA-001', '/dashboard'. Defaults to home page.",
+        },
+      },
+      required: [],
     },
   },
 ];
 
 // ── Tool executor ─────────────────────────────────────────────────────────────
 
-async function executeTool(
-  name: string,
-  input: Record<string, string>,
-): Promise<string> {
+async function executeTool(name: string, input: Record<string, string>): Promise<string> {
   try {
     if (name === "query_database") {
       const result = await runQuery(input.database as AllowedDatabase, input.query);
-      return JSON.stringify({
-        columns: result.columns,
-        rows: result.rows,
-        rowCount: result.rowCount,
-      });
+      return JSON.stringify({ columns: result.columns, rows: result.rows, rowCount: result.rowCount });
     }
-
     if (name === "list_tables") {
       const tables = await listTables(input.database as AllowedDatabase, input.schema);
       return JSON.stringify({ schema: input.schema, tables });
     }
-
     if (name === "list_schemas") {
       const schemas = await listSchemas(input.database as AllowedDatabase);
       return JSON.stringify({ database: input.database, schemas });
     }
-
     if (name === "search_code") {
       const results = await searchCode(input.query, input.project ?? undefined);
       return JSON.stringify({ query: input.query, results });
     }
-
     if (name === "read_file") {
       const result = await readFile(input.project, input.path);
       return JSON.stringify(result);
     }
-
     if (name === "list_directory") {
       const items = await listDirectory(input.project, input.path ?? "");
       return JSON.stringify({ project: input.project, path: input.path ?? "", items });
     }
-
+    if (name === "search_documents") {
+      const results = await searchDocuments(input.query);
+      return JSON.stringify({ query: input.query, results });
+    }
+    if (name === "portal_get") {
+      const params = input.params ? JSON.parse(input.params) as Record<string, string> : undefined;
+      const data = await portalGet(input.path, params);
+      return JSON.stringify(data);
+    }
+    if (name === "portal_screenshot") {
+      const result = await takePortalScreenshot(input.path ?? "/");
+      return JSON.stringify(result);
+    }
     return JSON.stringify({ error: `Unknown tool: ${name}` });
   } catch (e) {
     return JSON.stringify({ error: String(e) });
@@ -268,14 +310,22 @@ export async function POST(request: NextRequest) {
   const {
     messages,
     nomadLogs,
-  }: { messages: ChatMessage[]; nomadLogs?: string } = await request.json();
+    provider,
+  }: { messages: ChatMessage[]; nomadLogs?: string; provider?: ProviderConfig } =
+    await request.json();
 
   if (!messages?.length) {
     return new Response("messages required", { status: 400 });
   }
 
+  // Default to Anthropic if no provider supplied
+  const providerConfig: ProviderConfig = provider ?? {
+    provider: "anthropic",
+    model: "claude-sonnet-4-6",
+  };
+
   // Inject Nomad logs into the last user message
-  const conversation: Anthropic.MessageParam[] = messages.map((m, i) => {
+  const conversation = messages.map((m, i) => {
     if (i === messages.length - 1 && nomadLogs?.trim()) {
       return {
         role: m.role,
@@ -286,113 +336,29 @@ export async function POST(request: NextRequest) {
   });
 
   const encoder = new TextEncoder();
+  const adapter = createAdapter(providerConfig);
 
   const readable = new ReadableStream({
     async start(controller) {
-      const emit = (event: SSEEvent) =>
-        controller.enqueue(encodeEvent(encoder, event));
+      const emit = (event: SSEEvent) => controller.enqueue(encodeEvent(encoder, event));
 
       try {
-        // ── Agentic tool-use loop ─────────────────────────────────────────────
-        // Claude may call tools multiple times before giving the final answer.
-
-        const history: Anthropic.MessageParam[] = [...conversation];
-
-        let textWasEmitted = false;
-
-        for (let turn = 0; turn < 6; turn++) {
-          const response = await client.messages.create({
-            model: "claude-sonnet-4-6",
-            max_tokens: 4096,
-            system: SYSTEM_PROMPT,
-            tools: TOOLS,
-            messages: history,
-          });
-
-          // Collect any tool_use blocks from this turn
-          const toolUseBlocks = response.content.filter(
-            (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
-          );
-
-          // Stream any text blocks immediately
-          for (const block of response.content) {
-            if (block.type === "text" && block.text) {
-              textWasEmitted = true;
-              const words = block.text.split(/(?<=\s)/);
-              for (const chunk of words) {
-                emit({ type: "text", text: chunk });
-              }
-            }
-          }
-
-          // If Claude is done (no tool calls), exit the loop
-          if (response.stop_reason !== "tool_use" || toolUseBlocks.length === 0) {
-            break;
-          }
-
-          // Add Claude's response (with tool_use blocks) to history
-          history.push({ role: "assistant", content: response.content });
-
-          // Execute each tool and collect results
-          const toolResults: Anthropic.ToolResultBlockParam[] = [];
-
-          for (const block of toolUseBlocks) {
-            const input = block.input as Record<string, string>;
-
-            emit({ type: "tool_call", name: block.name, input });
-
-            const rawOutput = await executeTool(block.name, input);
-            let parsed: unknown;
-            try {
-              parsed = JSON.parse(rawOutput);
-            } catch {
-              parsed = rawOutput;
-            }
-
-            const hasError =
-              typeof parsed === "object" &&
-              parsed !== null &&
-              "error" in parsed;
-
-            emit({
-              type: "tool_result",
-              name: block.name,
-              output: parsed,
-              ...(hasError ? { error: (parsed as { error: string }).error } : {}),
-            });
-
-            toolResults.push({
-              type: "tool_result",
-              tool_use_id: block.id,
-              content: rawOutput,
-            });
-          }
-
-          // Add tool results to history for next Claude turn
-          history.push({ role: "user", content: toolResults });
-        }
-
-        // If the loop exhausted all turns without writing an answer, force a conclusion
-        if (!textWasEmitted) {
-          const conclusion = await client.messages.create({
-            model: "claude-sonnet-4-6",
-            max_tokens: 4096,
-            system:
-              SYSTEM_PROMPT +
-              "\n\nIMPORTANT: You have already gathered all the data you need from the tools. Do NOT call any more tools. Write your full diagnosis and fix NOW using the required format (## Root Cause, ## Fix, ## Why it happened).",
-            tools: TOOLS,
-            tool_choice: { type: "none" },
-            messages: history,
-          });
-          for (const block of conclusion.content) {
-            if (block.type === "text" && block.text) {
-              const words = block.text.split(/(?<=\s)/);
-              for (const chunk of words) {
-                emit({ type: "text", text: chunk });
-              }
-            }
-          }
-        }
+        await adapter.runAgenticLoop({
+          system: SYSTEM_PROMPT,
+          messages: conversation,
+          tools: TOOLS,
+          maxTurns: 6,
+          maxTokens: 4096,
+          onText: (text) => {
+            // Simulate word-by-word streaming
+            const words = text.split(/(?<=\s)/);
+            for (const chunk of words) emit({ type: "text", text: chunk });
+          },
+          onToolCall: (name, input) => emit({ type: "tool_call", name, input }),
+          onToolResult: (name, output, error) =>
+            emit({ type: "tool_result", name, output, ...(error ? { error } : {}) }),
+          executeTool,
+        });
       } catch (e) {
         emit({ type: "text", text: `\n\n⚠ Error: ${String(e)}` });
       } finally {
